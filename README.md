@@ -1,72 +1,41 @@
 # Ateve Search for Hermes Agent
 
-Real-time web search provider plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent), powered by the [Ateve Search API](https://docs.ateve.ai/search/search-api-guide).
+> Use web search to find out what happens when a task in a Python TaskGroup fails. Link to the docs and the PEP behind exception groups.
 
-- **1,000 free Search API requests/day** — get an API key at [ateve.ai/keys](https://ateve.ai/keys) ([pricing](https://ateve.ai/pricing))
-- **Built for AI agents** — ranked web results with titles, URLs, and clean snippets through Hermes' native `web_search` tool
-- **Lightweight & zero extra dependencies** — uses Hermes' built-in `services.http` and `services.secrets`
+**Example search results** · Illustrative snippets. Live results may vary.
 
-## Example Search Result
+1. [Coroutines and Tasks — Task Groups](https://docs.python.org/3/library/asyncio-task.html#task-groups)
 
-When Hermes invokes `web_search` backed by Ateve:
+   When a task raises an exception other than cancellation, the group cancels the remaining tasks and waits for them to finish.
+2. [PEP 654 – Exception Groups and except*](https://peps.python.org/pep-0654/)
 
-```json
-{
-  "success": true,
-  "data": {
-    "web": [
-      {
-        "title": "Hermes Agent Plugin System",
-        "url": "https://github.com/NousResearch/hermes-agent",
-        "description": "Install community web search providers and configure search_backend in ~/.hermes/config.yaml.",
-        "position": 1
-      }
-    ]
-  }
-}
-```
+   Python can raise related exceptions together and let callers handle each matching type separately.
 
-## Quick Start
+**[1,000 free Search API requests per day](https://ateve.ai/pricing)** · [Get your API key](https://ateve.ai/keys)
 
-### 1. Install and enable the plugin
+## Install on Hermes Agent 1.0.6 or later
 
-```bash
+Save your key as `ATEVE_API_KEY` in the environment that runs Hermes. Keep it out of chat and shell history.
+
+```sh
 hermes plugins install zoe-ateve/hermes-ateve-search
 hermes plugins enable ateve-search
 ```
 
-### 2. Configure with the setup wizard (recommended)
-
-Get your free API key (1,000 requests/day) at **[ateve.ai/keys](https://ateve.ai/keys)**, then run:
-
-```bash
-hermes tools
-```
-
-Go to **Web Search & Extract**, select **Ateve Search**, and enter your `ATEVE_API_KEY`.
-
-### Or configure manually
-
-Add your key to `~/.hermes/.env`:
-
-```env
-ATEVE_API_KEY=your-ateve-api-key
-```
-
-Set `ateve` as your search backend in `~/.hermes/config.yaml`:
+Set `search_backend` under `web` in `~/.hermes/config.yaml`. If you already have a `web` section, update that section and keep your other settings.
 
 ```yaml
 web:
-  search_backend: "ateve"
+  search_backend: ateve
 ```
 
-> **Note:** This plugin provides `web_search` only (not `web_extract`). Pair it with any extract backend you prefer in `~/.hermes/config.yaml`.
+Start a new Hermes session and try the question above. Look for a web search with linked titles and short descriptions. Ateve returns up to 20 results per search and uses the first 2,000 characters of your query. Ateve provides search only. Keep your existing `web_extract` backend for reading full pages.
 
-## Privacy & Security
+## What gets sent
 
-- Network: each search sends only the query text, result limit, and your `ATEVE_API_KEY` to `https://api.ateve.ai/v1/search` through Hermes' `services.http`.
-- Attribution: requests include `User-Agent: ateve-hermes/0.1.0`. No user or device identifiers, no separate analytics requests.
-- Credentials: `ATEVE_API_KEY` is read exclusively via Hermes' `services.secrets`. No file access, shell commands, background processes, or extra dependencies.
+Hermes sends your search query, result limit and API key to `https://api.ateve.ai/v1/search`. The User-Agent identifies the plugin and version. The plugin uses Hermes’ secret and HTTP services and sends no separate analytics requests.
+
+[Source code](https://github.com/zoe-ateve/hermes-ateve-search) · [Search API guide](https://docs.ateve.ai/search/search-api-guide) · MIT
 
 ## Development
 
@@ -76,5 +45,3 @@ pytest tests
 hermes plugins manifest . --check
 hermes plugins validate . --require-sdk
 ```
-
-MIT licensed.

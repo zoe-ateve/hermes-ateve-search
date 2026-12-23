@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_sdk.services import HttpError
+from hermes_sdk.services import HttpError, HttpResponse
 
 import importlib.util, pathlib, sys
 
@@ -35,7 +35,7 @@ class Http:
         if self.raises:
             raise self.raises
         raw = self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
-        return SimpleNamespace(status=self.status, body=raw, json=lambda: json.loads(raw))
+        return HttpResponse(status=self.status, headers={}, body=raw)
 
 
 def make(key="k-secret", **http):
@@ -71,7 +71,7 @@ def test_search_maps_results_and_request():
     assert (method, url) == ("POST", "https://api.ateve.ai/v1/search")
     assert kw["json"] == {"query": "hello", "max_results": 3}
     assert kw["headers"]["Authorization"] == "Bearer k-secret"
-    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.1.0"
+    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.1.1"
     assert "k-secret" not in url
 
 
@@ -112,9 +112,39 @@ def test_non_json_error_body():
 def test_transport_failure():
     p, _ = make(raises=HttpError("timed out", "failed"))
     out = p.search("q")
-    assert out["success"] is False and "timed out" in out["error"]
+    assert out["success"] is False and "request failed" in out["error"]
 
 
 def test_invalid_json_success_body():
     p, _ = make(status=200, body=b"nope")
     assert p.search("q")["success"] is False
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_does_not_forward_upstream_text(status):
+    echo = "Bearer k-secret"
+    p, _ = make(status=status, body={"error": {"code": echo, "message": echo}})
+    out = p.search("q")
+    assert not out["success"] and str(status) in out["error"]
+    assert "k-secret" not in str(out)
+
+
+def test_does_not_forward_exception_details():
+    p, _ = make(raises=HttpError("Authorization: Bearer k-secret", "failed"))
+    out = p.search("q")
+    assert not out["success"] and "k-secret" not in str(out)
+
+
+@pytest.mark.parametrize("body", [None, {}, {"results": {}}, {"error": "failed", "results": []}])
+def test_protocol_error(body):
+    assert not make(body=body)[0].search("q")["success"]
+
+
+def test_safe_hits_and_query_limit():
+    hits = [{"url": url} for url in ("file:///x", "https://", "https://u:p@test", "https://a/k-secret")]
+    hits.append({"url": "https://example.org", "title": "k-secret", "snippet": "k-secret"})
+    p, h = make(body={"results": hits})
+    out = p.search("x" * 2001, 1)
+    assert out["data"]["web"][0]["url"] == "https://example.org"
+    assert "k-secret" not in str(out)
+    assert len(h.calls[0][2]["json"]["query"]) == 2000

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from hermes_sdk import Plugin
 from hermes_sdk.providers import WebSearchProvider
@@ -65,7 +66,7 @@ class AteveWebSearchProvider(WebSearchProvider):
             return {"success": False, "error": "query must not be empty"}
         try:
             count = max(1, min(int(limit), MAX_RESULTS_CAP))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             count = 5
         try:
             response = self._services.http.request(
@@ -74,48 +75,57 @@ class AteveWebSearchProvider(WebSearchProvider):
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
-                    "User-Agent": "ateve-hermes/0.1.0",
+                    "User-Agent": "ateve-hermes/0.1.1",
                 },
                 json={"query": query[:2000], "max_results": count},
                 timeout=TIMEOUT_SECONDS,
             )
-        except HttpError as exc:
-            return {"success": False, "error": f"Ateve request failed: {exc}"}
+        except (HttpError, OSError, ValueError, RuntimeError):
+            # Exception details and upstream messages can contain request headers.
+            return {"success": False, "error": "Ateve request failed"}
         if response.status != 200:
-            return {"success": False, "error": _error_message(response)}
+            status = response.status
+            if type(status) is not int or not 100 <= status <= 599:
+                return {"success": False, "error": "Invalid Ateve response status"}
+            label = {401: "invalid_api_key", 403: "access denied", 429: "rate limited"}.get(status, "request failed")
+            return {"success": False, "error": f"Ateve Search HTTP {status} ({label})"}
         try:
             payload = response.json()
         except ValueError:
             return {"success": False, "error": "Ateve returned a response that is not valid JSON"}
         raw = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(raw, list) or payload.get("error"):
+            return {"success": False, "error": "Invalid Ateve search response"}
         web = []
-        for item in (raw if isinstance(raw, list) else [])[:count]:
-            if not isinstance(item, dict) or not item.get("url"):
+        for item in raw:
+            if len(web) >= count:
+                break
+            if not isinstance(item, dict) or not _safe_url(item.get("url")) or api_key in item["url"]:
                 continue
             web.append(
                 {
-                    "title": str(item.get("title") or ""),
+                    "title": str(item.get("title") or "").replace(api_key, "[redacted]"),
                     "url": str(item["url"]),
-                    "description": str(item.get("snippet") or ""),
+                    "description": str(item.get("snippet") or "").replace(api_key, "[redacted]"),
                     "position": len(web) + 1,
                 }
             )
         return {"success": True, "data": {"web": web}}
 
 
-def _error_message(response: Any) -> str:
-    detail = ""
+def _safe_url(value: object) -> bool:
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or c == "\\" for c in value):
+        return False
     try:
-        body = response.json()
-        error = body.get("error") if isinstance(body, dict) else None
-        if isinstance(error, dict):
-            detail = " ".join(
-                str(part) for part in (error.get("code"), error.get("message")) if part
-            )
+        parsed = urlsplit(value)
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.port != 0
+        )
     except ValueError:
-        pass
-    suffix = f": {detail}" if detail else ""
-    return f"Ateve Search API returned HTTP {response.status}{suffix}"
+        return False
 
 
 plugin.provider(AteveWebSearchProvider)

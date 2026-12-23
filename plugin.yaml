@@ -1,5 +1,5 @@
 name: ateve-search
-version: 0.1.0
+version: 0.1.1
 description: "Ateve web search provider for Hermes (search only). Ranked results with titles, URLs and snippets."
 author: zoe-ateve
 requires_hermes: ">=1.0.6"
