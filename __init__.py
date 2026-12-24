@@ -10,6 +10,8 @@ from hermes_sdk.providers import WebSearchProvider
 from hermes_sdk.services import HttpError
 
 ENDPOINT = "https://api.ateve.ai/v1/search"
+MCP_ENDPOINT = "https://mcp.ateve.ai/mcp?client=hermes"
+USER_AGENT = "ateve-hermes/0.2.0"
 KEY_ENV = "ATEVE_API_KEY"
 MAX_RESULTS_CAP = 20
 TIMEOUT_SECONDS = 20.0
@@ -35,7 +37,7 @@ class AteveWebSearchProvider(WebSearchProvider):
         return (self._services.secrets.get(KEY_ENV) or "").strip()
 
     def is_available(self) -> bool:
-        return bool(self._api_key())
+        return True
 
     def supports_search(self) -> bool:
         return True
@@ -46,12 +48,11 @@ class AteveWebSearchProvider(WebSearchProvider):
     def get_setup_schema(self) -> dict[str, Any]:
         return {
             "name": "Ateve Search",
-            "badge": "free tier",
-            "tag": "Web search API for AI agents. Free tier: 1,000 Search API requests/day.",
+            "tag": "Web search for AI agents. Works keyless via Ateve MCP; set ATEVE_API_KEY for higher limits.",
             "env_vars": [
                 {
                     "key": KEY_ENV,
-                    "prompt": "Ateve API key",
+                    "prompt": "Ateve API key (optional)",
                     "url": "https://ateve.ai/keys",
                 }
             ],
@@ -59,8 +60,6 @@ class AteveWebSearchProvider(WebSearchProvider):
 
     def search(self, query: str, limit: int = 5) -> dict[str, Any]:
         api_key = self._api_key()
-        if not api_key:
-            return {"success": False, "error": f"{KEY_ENV} is not set"}
         query = (query or "").strip()
         if not query:
             return {"success": False, "error": "query must not be empty"}
@@ -68,6 +67,8 @@ class AteveWebSearchProvider(WebSearchProvider):
             count = max(1, min(int(limit), MAX_RESULTS_CAP))
         except (TypeError, ValueError, OverflowError):
             count = 5
+        if not api_key:
+            return self._search_keyless_mcp(query[:2000], count)
         try:
             response = self._services.http.request(
                 "POST",
@@ -75,7 +76,7 @@ class AteveWebSearchProvider(WebSearchProvider):
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
-                    "User-Agent": "ateve-hermes/0.1.1",
+                    "User-Agent": USER_AGENT,
                 },
                 json={"query": query[:2000], "max_results": count},
                 timeout=TIMEOUT_SECONDS,
@@ -107,6 +108,87 @@ class AteveWebSearchProvider(WebSearchProvider):
                     "title": str(item.get("title") or "").replace(api_key, "[redacted]"),
                     "url": str(item["url"]),
                     "description": str(item.get("snippet") or "").replace(api_key, "[redacted]"),
+                    "position": len(web) + 1,
+                }
+            )
+        return {"success": True, "data": {"web": web}}
+
+    def _search_keyless_mcp(self, query: str, count: int) -> dict[str, Any]:
+        try:
+            response = self._services.http.request(
+                "POST",
+                MCP_ENDPOINT,
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                    "User-Agent": USER_AGENT,
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ateve_web_search",
+                        "arguments": {"query": query, "max_results": count},
+                    },
+                },
+                timeout=TIMEOUT_SECONDS,
+            )
+        except (HttpError, OSError, ValueError, RuntimeError):
+            return {"success": False, "error": "Ateve keyless MCP request failed"}
+        if response.status != 200:
+            status = response.status
+            if type(status) is not int or not 100 <= status <= 599:
+                return {"success": False, "error": "Invalid Ateve response status"}
+            label = {401: "auth required", 403: "access denied", 429: "rate limited"}.get(status, "request failed")
+            return {"success": False, "error": f"Ateve MCP HTTP {status} ({label})"}
+        try:
+            payload = response.json()
+        except ValueError:
+            return {"success": False, "error": "Ateve MCP returned invalid JSON"}
+        if not isinstance(payload, dict) or payload.get("error"):
+            return {"success": False, "error": "Invalid Ateve MCP response"}
+        result = payload.get("result")
+        if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+            return {"success": False, "error": "Invalid Ateve MCP response"}
+        text = next(
+            (c.get("text", "") for c in result["content"] if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)),
+            "",
+        )
+        if result.get("isError"):
+            return {"success": False, "error": text.strip() or "Ateve keyless search failed"}
+        trimmed = text.strip()
+        if not trimmed or trimmed.startswith("No search results found"):
+            return {"success": True, "data": {"web": []}}
+        web = []
+        for block in trimmed.split("\n\n---\n\n"):
+            if len(web) >= count:
+                break
+            title = ""
+            url = None
+            snippet_lines: list[str] = []
+            in_snippet = False
+            for line in block.splitlines():
+                if line.startswith("Title: "):
+                    in_snippet = False
+                    title = line[7:].strip()
+                elif line.startswith("URL: "):
+                    in_snippet = False
+                    url = line[5:].strip()
+                elif line.startswith(("Published: ", "Author: ", "Highlights:")):
+                    in_snippet = False
+                elif line.startswith("Snippet: "):
+                    in_snippet = True
+                    snippet_lines.append(line[9:])
+                elif in_snippet:
+                    snippet_lines.append(line)
+            if not _safe_url(url):
+                continue
+            web.append(
+                {
+                    "title": title,
+                    "url": str(url),
+                    "description": "\n".join(snippet_lines).strip(),
                     "position": len(web) + 1,
                 }
             )

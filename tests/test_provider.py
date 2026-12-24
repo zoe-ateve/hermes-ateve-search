@@ -49,10 +49,10 @@ def test_identity_and_flags():
     assert p.get_setup_schema()["env_vars"][0]["key"] == "ATEVE_API_KEY"
 
 
-def test_availability_follows_key():
+def test_availability_is_always_true_with_keyless_fallback():
     assert make(key="x")[0].is_available()
-    assert not make(key=None)[0].is_available()
-    assert not make(key="  ")[0].is_available()
+    assert make(key=None)[0].is_available()
+    assert make(key="  ")[0].is_available()
 
 
 def test_search_maps_results_and_request():
@@ -71,7 +71,7 @@ def test_search_maps_results_and_request():
     assert (method, url) == ("POST", "https://api.ateve.ai/v1/search")
     assert kw["json"] == {"query": "hello", "max_results": 3}
     assert kw["headers"]["Authorization"] == "Bearer k-secret"
-    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.1.1"
+    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.2.0"
     assert "k-secret" not in url
 
 
@@ -86,10 +86,38 @@ def test_empty_results_is_success():
     assert make(body={"results": []})[0].search("q") == {"success": True, "data": {"web": []}}
 
 
-def test_missing_key_sends_nothing():
-    p, h = make(key=None)
+def test_missing_key_uses_keyless_mcp():
+    mcp_body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Title: Keyless A\nURL: https://a.example\nSnippet: sa\n\n---\n\nTitle: Unsafe\nURL: file:///x\nSnippet: no",
+                }
+            ]
+        },
+    }
+    p, h = make(key=None, body=mcp_body)
+    out = p.search("hello", limit=3)
+    assert out == {"success": True, "data": {"web": [
+        {"title": "Keyless A", "url": "https://a.example", "description": "sa", "position": 1},
+    ]}}
+    method, url, kw = h.calls[0]
+    assert (method, url) == ("POST", "https://mcp.ateve.ai/mcp?client=hermes")
+    assert "Authorization" not in kw["headers"]
+    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.2.0"
+    assert kw["json"]["params"] == {"name": "ateve_web_search", "arguments": {"query": "hello", "max_results": 3}}
+
+
+def test_keyless_mcp_rate_limit_error():
+    p, _ = make(
+        key=None,
+        body={"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": "Daily limit reached"}]}},
+    )
     out = p.search("q")
-    assert out["success"] is False and "ATEVE_API_KEY" in out["error"] and not h.calls
+    assert out["success"] is False and "Daily limit reached" in out["error"]
 
 
 def test_blank_query_sends_nothing():
