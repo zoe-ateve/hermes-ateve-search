@@ -234,3 +234,22 @@ def test_extract_redacts_key_and_network_errors():
     assert 'k-secret' not in str(p.extract(['https://example.org']))
     p, _ = make(raises=HttpError('Authorization: Bearer k-secret', 'failed'))
     assert 'k-secret' not in str(p.extract(['https://example.org']))
+
+
+@pytest.mark.parametrize("text", ["", "unexpected upstream data", "URL: file:///etc/example"])
+def test_unrecognized_mcp_data_is_never_a_successful_empty_search(text):
+    p, _ = make(key=None, body={"result": {"content": [{"type": "text", "text": text}]}})
+    assert p.search("q") == {"success": False, "error": "Invalid Ateve MCP search results"}
+
+
+def test_explicit_empty_mcp_search():
+    p, _ = make(key=None, body={"result": {"content": [{"type": "text", "text": "No search results found."}]}})
+    assert p.search("q") == {"success": True, "data": {"web": []}}
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_anonymous_http_errors_preserve_failover_status(status):
+    p, _ = make(key=None, body={"error": "sensitive"}, status=status)
+    out = p.search("q")
+    assert not out["success"] and out["error"].startswith(f"HTTP {status}")
+    assert "sensitive" not in out["error"]

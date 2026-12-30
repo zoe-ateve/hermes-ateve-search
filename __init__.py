@@ -146,7 +146,7 @@ class AteveWebSearchProvider(WebSearchProvider):
             if type(status) is not int or not 100 <= status <= 599:
                 return {"success": False, "error": "Invalid Ateve response status"}
             label = {401: "auth required", 403: "access denied", 429: "rate limited"}.get(status, "request failed")
-            return {"success": False, "error": f"Ateve MCP HTTP {status} ({label})"}
+            return {"success": False, "error": f"HTTP {status} (Ateve MCP {label})"}
         try:
             payload = response.json()
         except ValueError:
@@ -163,7 +163,7 @@ class AteveWebSearchProvider(WebSearchProvider):
         if result.get("isError"):
             return {"success": False, "error": _mcp_error(text)}
         trimmed = text.strip()
-        if not trimmed or trimmed.startswith("No search results found"):
+        if trimmed.startswith("No search results found"):
             return {"success": True, "data": {"web": []}}
         web = []
         for block in trimmed.split("\n\n---\n\n"):
@@ -197,8 +197,9 @@ class AteveWebSearchProvider(WebSearchProvider):
                     "position": len(web) + 1,
                 }
             )
+        if not web:
+            return {"success": False, "error": "Invalid Ateve MCP search results"}
         return {"success": True, "data": {"web": web}}
-
 
     def extract(self, urls: list[str], **kwargs: Any) -> list[dict[str, Any]]:
         key = self._api_key()
