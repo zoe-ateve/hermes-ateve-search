@@ -1,7 +1,8 @@
-"""Ateve web search provider for Hermes Agent (search only)."""
+"""Ateve search and page extraction provider for Hermes Agent."""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -11,7 +12,7 @@ from hermes_sdk.services import HttpError
 
 ENDPOINT = "https://api.ateve.ai/v1/search"
 MCP_ENDPOINT = "https://mcp.ateve.ai/mcp?client=hermes"
-USER_AGENT = "ateve-hermes/0.2.0"
+USER_AGENT = "ateve-hermes/0.3.0"
 KEY_ENV = "ATEVE_API_KEY"
 MAX_RESULTS_CAP = 20
 TIMEOUT_SECONDS = 20.0
@@ -20,7 +21,7 @@ plugin = Plugin()
 
 
 class AteveWebSearchProvider(WebSearchProvider):
-    """Search-only provider backed by the Ateve Search API."""
+    """Search and Markdown extraction with optional credentials."""
 
     def __init__(self, services: Any) -> None:
         self._services = services
@@ -37,18 +38,22 @@ class AteveWebSearchProvider(WebSearchProvider):
         return (self._services.secrets.get(KEY_ENV) or "").strip()
 
     def is_available(self) -> bool:
+        # Older hosts have no keyless hook and gate even explicitly selected providers here.
+        return bool(self._api_key()) or not callable(getattr(WebSearchProvider, "is_keyless_available", None))
+
+    def is_keyless_available(self) -> bool:
         return True
 
     def supports_search(self) -> bool:
         return True
 
     def supports_extract(self) -> bool:
-        return False
+        return True
 
     def get_setup_schema(self) -> dict[str, Any]:
         return {
             "name": "Ateve Search",
-            "tag": "Web search for AI agents. Works keyless via Ateve MCP; set ATEVE_API_KEY for higher limits.",
+            "tag": "Web search and Markdown extraction. Works keyless via Ateve MCP; set ATEVE_API_KEY for higher limits.",
             "env_vars": [
                 {
                     "key": KEY_ENV,
@@ -141,7 +146,7 @@ class AteveWebSearchProvider(WebSearchProvider):
             if type(status) is not int or not 100 <= status <= 599:
                 return {"success": False, "error": "Invalid Ateve response status"}
             label = {401: "auth required", 403: "access denied", 429: "rate limited"}.get(status, "request failed")
-            return {"success": False, "error": f"Ateve MCP HTTP {status} ({label})"}
+            return {"success": False, "error": f"HTTP {status} (Ateve MCP {label})"}
         try:
             payload = response.json()
         except ValueError:
@@ -156,9 +161,9 @@ class AteveWebSearchProvider(WebSearchProvider):
             "",
         )
         if result.get("isError"):
-            return {"success": False, "error": text.strip() or "Ateve keyless search failed"}
+            return {"success": False, "error": _mcp_error(text)}
         trimmed = text.strip()
-        if not trimmed or trimmed.startswith("No search results found"):
+        if trimmed.startswith("No search results found"):
             return {"success": True, "data": {"web": []}}
         web = []
         for block in trimmed.split("\n\n---\n\n"):
@@ -192,7 +197,65 @@ class AteveWebSearchProvider(WebSearchProvider):
                     "position": len(web) + 1,
                 }
             )
+        if not web:
+            return {"success": False, "error": "Invalid Ateve MCP search results"}
         return {"success": True, "data": {"web": web}}
+
+    def extract(self, urls: list[str], **kwargs: Any) -> list[dict[str, Any]]:
+        key = self._api_key()
+        results = []
+        for url in urls:
+            if not _safe_url(url) or len(url) > 8192 or (key and key in url):
+                results.append({"url": str(url).replace(key, "[redacted]") if key else url, "title": "", "content": "", "raw_content": "", "error": "Invalid HTTP(S) URL"})
+                continue
+            try:
+                headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
+                if key:
+                    headers["Authorization"] = "Bearer " + key
+                    endpoint = "https://api.ateve.ai/v1/fetch"
+                    body = {"url": url}
+                else:
+                    headers["Accept"] = "application/json, text/event-stream"
+                    endpoint = MCP_ENDPOINT
+                    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "ateve_fetch", "arguments": {"url": url}}}
+                response = self._services.http.request("POST", endpoint, headers=headers, json=body, timeout=TIMEOUT_SECONDS)
+                if type(response.status) is not int or response.status != 200:
+                    error = "Ateve rate limit reached" if response.status == 429 else "Ateve extraction request failed"
+                    raise ValueError(error)
+                payload = response.json()
+                if not isinstance(payload, dict) or payload.get("error"):
+                    raise ValueError("Invalid Ateve extraction response")
+                if not key:
+                    result = payload.get("result")
+                    if not isinstance(result, dict):
+                        raise ValueError("Invalid Ateve MCP response")
+                    blocks = result.get("content", [])
+                    text = next((x["text"] for x in blocks if isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str)), "") if isinstance(blocks, list) else ""
+                    if result.get("isError"):
+                        raise ValueError(_mcp_error(text))
+                    payload = result.get("structuredContent")
+                    if payload is None:
+                        payload = json.loads(text)
+                if not isinstance(payload, dict) or not isinstance(payload.get("title"), str) or not isinstance(payload.get("content"), str):
+                    raise ValueError("Invalid Ateve extraction response")
+                title, content = payload["title"], payload["content"]
+                if key:
+                    title, content = title.replace(key, "[redacted]"), content.replace(key, "[redacted]")
+                results.append({"url": url, "title": title, "content": content, "raw_content": content})
+            except (HttpError, OSError, ValueError, RuntimeError, TypeError) as exc:
+                # Only locally authored error labels may leave the HTTP boundary.
+                error = str(exc) if isinstance(exc, ValueError) and str(exc) in (
+                    "Ateve rate limit reached", "Ateve extraction request failed", "Invalid Ateve extraction response", "Invalid Ateve MCP response", "Ateve keyless request failed") else "Ateve extraction request failed"
+                results.append({"url": url, "title": "", "content": "", "raw_content": "", "error": error})
+        return results
+
+
+def _mcp_error(text: str) -> str:
+    normalized = text.lower()
+    if any(value in normalized for value in ("rate limit", "daily limit", "daily free", "quota", "429")):
+        return "Ateve rate limit reached"
+    return "Ateve keyless request failed"
 
 
 def _safe_url(value: object) -> bool:
@@ -204,6 +267,7 @@ def _safe_url(value: object) -> bool:
             parsed.scheme in ("http", "https")
             and bool(parsed.hostname)
             and parsed.username is None
+            and parsed.password is None
             and parsed.port != 0
         )
     except ValueError:
