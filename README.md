@@ -1,47 +1,47 @@
-# Ateve Search for Hermes Agent
+# Ateve Search and Fetch for Hermes
 
-> Use web search to find out what happens when a task in a Python TaskGroup fails. Link to the docs and the PEP behind exception groups.
+A web provider for search results and Markdown page extraction. It works without an API key through Ateve's hosted MCP endpoint. An optional `ATEVE_API_KEY` uses the REST API instead.
 
-**Example search results** · Illustrative snippets. Live results may vary.
-
-1. [Coroutines and Tasks — Task Groups](https://docs.python.org/3/library/asyncio-task.html#task-groups)
-
-   When a task raises an exception other than cancellation, the group cancels the remaining tasks and waits for them to finish.
-2. [PEP 654 – Exception Groups and except*](https://peps.python.org/pep-0654/)
-
-   Python can raise related exceptions together and let callers handle each matching type separately.
-
-**[1,000 free Search API requests per day](https://ateve.ai/pricing)** · [Get your API key](https://ateve.ai/keys)
-
-## Install on Hermes Agent 1.0.6 or later
-
-Save your key as `ATEVE_API_KEY` in the environment that runs Hermes. Keep it out of chat and shell history.
+## Install and choose a provider
 
 ```sh
 hermes plugins install zoe-ateve/hermes-ateve-search
 hermes plugins enable ateve-search
 ```
 
-Set `search_backend` under `web` in `~/.hermes/config.yaml`. If you already have a `web` section, update that section and keep your other settings.
+To select Ateve explicitly, update the existing `web` section in `~/.hermes/config.yaml`:
 
 ```yaml
 web:
   search_backend: ateve
+  extract_backend: ateve
 ```
 
-Start a new Hermes session and try the question above. Look for a web search with linked titles and short descriptions. Ateve returns up to 20 results per search and uses the first 2,000 characters of your query. Ateve provides search only. Keep your existing `web_extract` backend for reading full pages.
+Restart the Hermes session. Installation does not edit your configuration or select Ateve over an existing provider. Search and extraction can use different providers.
 
-## What gets sent
+On hosts exposing the SDK's `is_keyless_available` capability, the plugin reports credentialed availability only when a key is configured and separately reports keyless availability. Participation in an automatic keyless rotation depends on the host's selection policy and plugin proxy support. Older hosts without this capability keep the plugin available for the existing explicit keyless setup. This plugin does not change the host's rotation order.
 
-Hermes sends your search query, result limit and API key to `https://api.ateve.ai/v1/search`. The User-Agent identifies the plugin and version. The plugin uses Hermes’ secret and HTTP services and sends no separate analytics requests.
+## Optional credentials and limits
 
-[Source code](https://github.com/zoe-ateve/hermes-ateve-search) · [Search API guide](https://docs.ateve.ai/search/search-api-guide) · MIT
+Configure `ATEVE_API_KEY` through the Hermes secret service for higher limits. Keep credentials out of chat, source files, URLs and shell history. With no key, both search and extraction use MCP. With a key, both use REST; an invalid key is reported instead of silently switching to anonymous access.
+
+Anonymous access is limited by Ateve per public IP. Search and extraction share the server's daily and short-term quota. Current server defaults are 100 requests per UTC day and 2 requests per second; deployed settings can differ. Daily quota exhaustion, short-term rate limits and HTTP 429 are reported as rate-limit errors so a compatible host can fail over. The plugin makes one request per search or extracted URL and does not retry automatically. Extraction returns one result or error per supplied URL. A batch consumes one request for each valid URL attempted.
+
+Search accepts up to 20 results and sends the first 2,000 query characters. Successful results contain title, URL, description and position. Fetch accepts HTTP(S) URLs without credentials and returns title and Markdown content. Hermes applies its normal website and private-network policies before calling the provider. Other integrations calling the provider directly must apply their own destination policy.
+
+## Data sent and attribution
+
+Search sends the query and result limit. Fetch sends the requested URL. Without a key these go to `https://mcp.ateve.ai/mcp?client=hermes`, using `ateve_web_search` or `ateve_fetch`. With a key these go to `https://api.ateve.ai/v1/search` or `/v1/fetch`, with the key in the authorization header. Both transports send `User-Agent: ateve-hermes/0.3.0` to identify the plugin version. There are no separate analytics requests, installation identifiers or personal identifiers added by the plugin.
 
 ## Development
 
-```bash
+Use a Python version supported by Hermes and install its SDK and pytest:
+
+```sh
 pip install -e /path/to/hermes-agent pytest
 pytest tests
 hermes plugins manifest . --check
 hermes plugins validate . --require-sdk
 ```
+
+The tests use mock HTTP responses. They cover both transports, search and extraction, legacy availability, rate-limit normalization, invalid responses, URL validation and credential redaction. They do not make live searches or fetch pages.

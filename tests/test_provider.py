@@ -45,14 +45,15 @@ def make(key="k-secret", **http):
 
 def test_identity_and_flags():
     p, _ = make()
-    assert p.name == "ateve" and p.supports_search() and not p.supports_extract()
+    assert p.name == "ateve" and p.supports_search() and p.supports_extract()
     assert p.get_setup_schema()["env_vars"][0]["key"] == "ATEVE_API_KEY"
 
 
-def test_availability_is_always_true_with_keyless_fallback():
+def test_availability_separates_credentials_and_keyless():
     assert make(key="x")[0].is_available()
-    assert make(key=None)[0].is_available()
-    assert make(key="  ")[0].is_available()
+    assert not make(key=None)[0].is_available()
+    assert make(key=None)[0].is_keyless_available()
+    assert not make(key="  ")[0].is_available()
 
 
 def test_search_maps_results_and_request():
@@ -71,7 +72,7 @@ def test_search_maps_results_and_request():
     assert (method, url) == ("POST", "https://api.ateve.ai/v1/search")
     assert kw["json"] == {"query": "hello", "max_results": 3}
     assert kw["headers"]["Authorization"] == "Bearer k-secret"
-    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.2.0"
+    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.3.0"
     assert "k-secret" not in url
 
 
@@ -107,7 +108,7 @@ def test_missing_key_uses_keyless_mcp():
     method, url, kw = h.calls[0]
     assert (method, url) == ("POST", "https://mcp.ateve.ai/mcp?client=hermes")
     assert "Authorization" not in kw["headers"]
-    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.2.0"
+    assert kw["headers"]["User-Agent"] == "ateve-hermes/0.3.0"
     assert kw["json"]["params"] == {"name": "ateve_web_search", "arguments": {"query": "hello", "max_results": 3}}
 
 
@@ -117,7 +118,7 @@ def test_keyless_mcp_rate_limit_error():
         body={"jsonrpc": "2.0", "id": 1, "result": {"isError": True, "content": [{"type": "text", "text": "Daily limit reached"}]}},
     )
     out = p.search("q")
-    assert out["success"] is False and "Daily limit reached" in out["error"]
+    assert out["success"] is False and "rate limit" in out["error"]
 
 
 def test_blank_query_sends_nothing():
@@ -176,3 +177,60 @@ def test_safe_hits_and_query_limit():
     assert out["data"]["web"][0]["url"] == "https://example.org"
     assert "k-secret" not in str(out)
     assert len(h.calls[0][2]["json"]["query"]) == 2000
+
+
+def test_legacy_host_preserves_explicit_keyless(monkeypatch):
+    monkeypatch.delattr(mod.WebSearchProvider, 'is_keyless_available')
+    assert make(key=None)[0].is_available()
+
+
+@pytest.mark.parametrize('key', [None, 'k-secret'])
+def test_extract_uses_matching_transport(key):
+    page = {'title': 'Example', 'content': '# Example'}
+    body = page if key else {'result': {'structuredContent': page, 'content': []}}
+    p, h = make(key=key, body=body)
+    out = p.extract(['https://example.org'], format='markdown')
+    assert out == [{'url': 'https://example.org', 'title': 'Example', 'content': '# Example', 'raw_content': '# Example'}]
+    method, url, kw = h.calls[0]
+    assert method == 'POST'
+    assert kw['headers']['User-Agent'] == 'ateve-hermes/0.3.0'
+    if key:
+        assert url == 'https://api.ateve.ai/v1/fetch'
+        assert kw['json'] == {'url': 'https://example.org'}
+        assert kw['headers']['Authorization'] == 'Bearer k-secret'
+    else:
+        assert url == mod.MCP_ENDPOINT
+        assert 'Authorization' not in kw['headers']
+        assert kw['json']['params'] == {'name': 'ateve_fetch', 'arguments': {'url': 'https://example.org'}}
+
+
+def test_extract_text_json_fallback():
+    p, _ = make(key=None, body={'result': {'content': [{'type': 'text', 'text': '{"title":"A","content":"B"}'}]}})
+    assert p.extract(['http://example.org'])[0]['content'] == 'B'
+
+
+@pytest.mark.parametrize('url', ['file:///tmp/x', 'https://u:p@example.org', 'https://example.org:bad', 'https://example.org\\evil', 'https://example.org\n'])
+def test_extract_bad_urls_send_nothing(url):
+    p, h = make()
+    assert p.extract([url])[0]['error']
+    assert not h.calls
+
+
+@pytest.mark.parametrize('message', ["You've reached Ateve's daily free MCP request limit.", '429', 'quota exceeded', 'Daily limit reached'])
+def test_daily_limit_is_rate_limit_for_search_and_extract(message):
+    p, _ = make(key=None, body={'result': {'isError': True, 'content': [{'type': 'text', 'text': message}]}})
+    assert p.search('q')['error'] == 'Ateve rate limit reached'
+    assert p.extract(['https://example.org'])[0]['error'] == 'Ateve rate limit reached'
+
+
+def test_keyless_mcp_error_text_not_echoed():
+    p, _ = make(key=None, body={'result': {'isError': True, 'content': [{'type': 'text', 'text': 'private upstream details'}]}})
+    assert 'private' not in str(p.search('q'))
+    assert 'private' not in str(p.extract(['https://example.org']))
+
+
+def test_extract_redacts_key_and_network_errors():
+    p, _ = make(body={'title': 'k-secret', 'content': 'k-secret'})
+    assert 'k-secret' not in str(p.extract(['https://example.org']))
+    p, _ = make(raises=HttpError('Authorization: Bearer k-secret', 'failed'))
+    assert 'k-secret' not in str(p.extract(['https://example.org']))
